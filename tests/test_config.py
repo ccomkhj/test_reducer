@@ -26,3 +26,13 @@ def test_pyproject_settings_and_validation(tmp_path):
     (tmp_path / "pyproject.toml").write_text("[tool.test-reducer]\nsorce = 'typo'\n")
     with pytest.raises(ConfigError, match="sorce"):
         Config.load(tmp_path)
+
+
+def test_run_help_states_each_default_once(capsys):
+    from test_reducer.cli import main
+
+    with pytest.raises(SystemExit):
+        main(["run", "-h"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "(default: None)" not in out and ") (default:" not in out
+    assert "(default: 5.0)" in out  # taken from Config, not restated

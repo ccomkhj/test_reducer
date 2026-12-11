@@ -25,7 +25,7 @@ from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 from . import __version__, _git
 from .config import Config, ConfigError
 from .model import (
-    ERROR, FAILING, FLAKY, KEPT, KILLED, NO_COVERAGE, REDUNDANT, SURVIVED, TIMEOUT,
+    BREAKS_IMPORT, ERROR, FAILING, FLAKY, KEPT, KILLED, NO_COVERAGE, NOT_RUN, REDUNDANT, SURVIVED, TIMEOUT,
     Mutant, Report, Summary, TestResult, short_nodeid,
 )
 from .mutation import SourceModule, get_operators
@@ -38,6 +38,14 @@ VERIFY_ROUNDS = 3
 
 class AnalysisError(RuntimeError):
     pass
+
+
+class Interrupted(AnalysisError):
+    """Stopped during the mutant phase; ``report`` holds what was measured (``partial=True``)."""
+
+    def __init__(self, report: Report):
+        super().__init__("interrupted")
+        self.report = report
 
 
 def _noop(event: str, **data) -> None:
@@ -67,6 +75,7 @@ def analyze(config: Config, progress: Optional[Progress] = None) -> Report:
                           isolate=config.isolate, source_files=[str(f) for f in files])
     warnings: List[str] = []
     stats: Dict[str, int] = {}
+    interrupted = False
     try:
         runner.probe()
         tests, test_paths, global_lines = _baseline(runner, config, files, warnings, progress)
@@ -75,6 +84,7 @@ def analyze(config: Config, progress: Optional[Progress] = None) -> Report:
             _mark_candidates(config, tests, test_paths, warnings)
         mutants, modules, filtered = _generate(config, files, operators, passing, global_lines, warnings)
         todo = [m for m in mutants if not m.status]
+        generated, reachable = len(mutants) + filtered, len(todo)
         if config.max_mutants and len(todo) > config.max_mutants:
             sample = {m.id for m in random.Random(config.seed).sample(todo, config.max_mutants)}
             dropped = len(todo) - len(sample)
@@ -104,51 +114,97 @@ def analyze(config: Config, progress: Optional[Progress] = None) -> Report:
             return out
 
         # 3. Kill matrix ------------------------------------------------------
-        progress("mutants", total=len(mutants) + filtered, todo=len(todo), filtered=filtered,
-                 jobs=config.jobs, mode="isolated" if config.isolate or not runner.use_fork else "fork")
-        for i, (m, out) in enumerate(_parallel(config.jobs, todo, lambda m: execute(m, m.covered_by)), 1):
-            _record(m, out, order)
-            progress("mutant_done", mutant=m, done=i, todo=len(todo))
+        fork = runner.use_fork and not config.isolate
+        progress("mutants", generated=generated, filtered=filtered, reachable=reachable,
+                 todo=len(todo), sampled=len(todo) < reachable, jobs=config.jobs,
+                 mode="fork" if fork else "isolated",
+                 estimate=estimate_seconds(todo, durations, overhead, config.jobs, fork))
+        report: Optional[Report] = None
+        try:
+            for i, (m, out) in enumerate(_parallel(config.jobs, todo, lambda m: execute(m, m.covered_by)), 1):
+                _record(m, out, order)
+                progress("mutant_done", mutant=m, done=i, todo=len(todo))
 
-        # 4. Reduce, then 5. verify and re-solve until the matrix is stable ----
-        report = build_report(config, tests, mutants, warnings, python)
-        if config.verify:
-            report = _verify(config, report, tests, mutants, warnings, python, execute, progress)
+            # 4. Reduce, then 5. verify and re-solve until the matrix is stable ----
+            report = build_report(config, tests, mutants, warnings, python)
+            if config.verify:
+                report = _verify(config, report, tests, mutants, warnings, python, execute, progress)
+        except KeyboardInterrupt:
+            interrupted = True
+            not_run = [m for m in mutants if not m.status]
+            for m in not_run:
+                m.status = NOT_RUN
+            stage = "verification" if report is not None else "the mutant phase"
+            warnings.append(f"PARTIAL: interrupted during {stage} ({len(not_run)} mutant(s) not run); "
+                            "verdicts are incomplete, so `prune` and `pytest --reduced` refuse this report")
+            report = build_report(config, tests, mutants, warnings, python)
+            report.partial = True
+            _finish(config, report, stats, filtered, started)
+            raise Interrupted(report) from None
     finally:
-        runner.cleanup()
+        runner.cleanup(force=interrupted)
 
-    report.settings["execution"] = stats
-    report.fingerprints = fingerprints(config, report)
-    report.summary.mutants_filtered = filtered
-    report.summary.elapsed = round(time.monotonic() - started, 2)
+    _finish(config, report, stats, filtered, started)
     progress("done", report=report)
     return report
 
 
+def _finish(config: Config, report: Report, stats: Dict[str, int], filtered: int, started: float) -> None:
+    report.settings["execution"] = stats
+    report.fingerprints = fingerprints(config, report)
+    report.summary.mutants_filtered = filtered
+    report.summary.elapsed = round(time.monotonic() - started, 2)
+
+
+#: Rough cost of forking a warm pytest session and hot-patching one function.
+FORK_COST = 0.05
+
+
+def estimate_seconds(todo: List[Mutant], durations: Dict[str, float], overhead: float, jobs: int,
+                     fork: bool) -> float:
+    """Expected wall time of the kill-matrix phase: each mutant runs every test that reaches it.
+
+    Import-time mutants always pay a fresh interpreter + collection (``overhead``). A lower
+    bound: it assumes ``jobs`` workers scale perfectly, which heavy suites rarely do.
+    """
+    total = 0.0
+    for m in todo:
+        startup = FORK_COST if fork and not m.import_time else overhead
+        total += startup + sum(durations[t] for t in m.covered_by)
+    return total / max(1, jobs)
+
+
 # --------------------------------------------------------------------------- #
 def _parallel(jobs: int, items: List[Mutant], fn) -> Iterable[Tuple[Mutant, MutantOutcome]]:
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = {pool.submit(fn, m): m for m in items}
-        try:
-            for fut in as_completed(futures):
-                yield futures[fut], fut.result()
-        except BaseException:
-            for f in futures:
-                f.cancel()
-            raise
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    futures = {pool.submit(fn, m): m for m in items}
+    try:
+        for fut in as_completed(futures):
+            yield futures[fut], fut.result()
+    except BaseException:
+        # Don't wait for running mutants: the caller's cleanup kills their processes.
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    pool.shutdown()
 
 
 def _record(m: Mutant, out: MutantOutcome, order: Dict[str, int]) -> None:
+    """Store an outcome. A test that could not import the mutated module is never a killer."""
+    crashed = set(out.crashed)
+    failed = set(out.killers) - crashed
+    hung = set(out.timed_out) - crashed
     if out.invalid or out.error:
         m.status = ERROR
-    elif out.killers or out.crashed:
+    elif failed:
         m.status = KILLED
-    elif out.timed_out:
+    elif hung:
         m.status = TIMEOUT
+    elif crashed:
+        m.status = BREAKS_IMPORT
     else:
         m.status = SURVIVED
-    m.killers = sorted(set(out.killers) | set(out.timed_out) | set(out.crashed), key=order.__getitem__)
-    m.crashed = list(out.crashed)
+    m.killers = sorted(failed | hung, key=order.__getitem__)
+    m.crashed = sorted(crashed, key=order.__getitem__)
     m.detail = out.status_detail
 
 
@@ -247,7 +303,10 @@ def _generate(config: Config, files: List[Path], operators, passing: List[TestRe
         modules[rel] = module
         wanted = []
         for p in module.points:
-            if any((rel, ln) in global_lines for ln in p.lines):
+            # Only import-time code can be reached by importing; a function body runs only
+            # when a test calls it, which per-test coverage records.
+            import_time = p.scope is None and any((rel, ln) in global_lines for ln in p.lines)
+            if import_time:
                 covered = list(all_passing)
             else:
                 covering: Set[str] = set()
@@ -256,15 +315,16 @@ def _generate(config: Config, files: List[Path], operators, passing: List[TestRe
                 covered = sorted(covering, key=order.__getitem__)
             if config.since and not candidates.intersection(covered):
                 continue  # only mutants a changed test reaches can tell whether it adds anything
-            wanted.append((p, covered))
-        module.classify([p for p, _ in wanted])
-        for p, covered in wanted:
+            wanted.append((p, covered, import_time))
+        module.classify([p for p, _, _ in wanted])
+        for p, covered, import_time in wanted:
             if p.redundancy:
                 filtered += 1
                 continue
-            m = Mutant(id=f"{rel}:{p.index}", file=rel, index=p.index, line=p.line, col=p.col,
+            m = Mutant(id=f"{rel}#{p.index}", file=rel, index=p.index, line=p.line, col=p.col,
                        operator=p.operator, description=p.description, original=p.original,
-                       replacement=p.replacement, lines=list(p.lines), covered_by=covered)
+                       replacement=p.replacement, lines=list(p.lines), covered_by=covered,
+                       import_time=import_time)
             if not covered:
                 m.status = NO_COVERAGE
             mutants.append(m)
@@ -295,13 +355,12 @@ def _verify(config: Config, report: Report, tests: Dict[str, TestResult], mutant
         unstable_round = 0
         jobs = {m.id: ts for m, ts in work}
         for m, out in _parallel(config.jobs, [m for m, _ in work], lambda m: execute(m, jobs[m.id])):
-            reproduced = set(out.killers) | set(out.timed_out) | set(out.crashed)
+            reproduced = (set(out.killers) | set(out.timed_out)) - set(out.crashed)
             claimed = [k for k in m.killers if k in jobs[m.id]]
             lost = [k for k in claimed if k not in reproduced]
             if lost:
                 unstable_round += len(lost)
                 m.killers = [k for k in m.killers if k not in lost]
-                m.crashed = [k for k in m.crashed if k not in lost]
                 if not m.killers:
                     m.status = SURVIVED
             else:
@@ -329,28 +388,19 @@ def build_report(config: Config, tests: Dict[str, TestResult], mutants: List[Mut
     passing = [t for t in tests.values() if t.passed]
     kills: Dict[str, List[str]] = {t.nodeid: [] for t in passing}
     sole_killer: Dict[str, int] = {}
-    crash_only: List[Mutant] = []
     for m in mutants:
         if m.status in (KILLED, TIMEOUT):
-            # Failing because the module no longer imports says nothing about a test.
-            credited = [k for k in m.killers if k not in m.crashed]
-            if not credited:
-                crash_only.append(m)
-            for k in credited:
+            for k in m.killers:
                 if k in kills:
                     kills[k].append(m.id)
-            if len(credited) == 1:
-                sole_killer[credited[0]] = sole_killer.get(credited[0], 0) + 1
+            if len(m.killers) == 1:
+                sole_killer[m.killers[0]] = sole_killer.get(m.killers[0], 0) + 1
     lines = {t.nodeid: [f"{f}:{ln}" for f, ls in t.lines.items() for ln in ls] for t in passing}
     line_owner: Dict[str, List[str]] = {}
     for t, ls in lines.items():
         for ln in ls:
             line_owner.setdefault(ln, []).append(t)
     reqs = requirement_sets(kills, lines if config.keep_coverage else None)
-    for m in crash_only:  # still must be caught by the reduced suite, by any of them
-        for k in m.killers:
-            if k in reqs:
-                reqs[k].add(("m", m.id))
     required = [t.nodeid for t in passing if t.pinned or not t.candidate]
     red = reduce_suite(reqs, {t.nodeid: t.duration for t in passing},
                        optimize=config.optimize, strategy=config.strategy, required=required)
@@ -410,6 +460,10 @@ def build_report(config: Config, tests: Dict[str, TestResult], mutants: List[Mut
             s.mutants_timeout += 1
         elif m.status == ERROR:
             s.mutants_error += 1
+        elif m.status == BREAKS_IMPORT:
+            s.mutants_breaks_import += 1
+        elif m.status == NOT_RUN:
+            s.mutants_not_run += 1
     s.duration_full = round(sum(t.duration for t in passing), 4)
     s.duration_kept = round(sum(tests[t].duration for t in red.kept), 4)
 

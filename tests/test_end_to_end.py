@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 from test_reducer.cli import main
-from test_reducer.model import NO_COVERAGE, TIMEOUT, Report
+from test_reducer.model import BREAKS_IMPORT, NO_COVERAGE, TIMEOUT, Report
 
 PROJECT = {
     "calc.py": '''
@@ -27,6 +27,12 @@ PROJECT = {
                 n -= 1
                 steps += 1
             return steps
+
+
+        def never_called(s):
+            if s.endswith("Z"):
+                s = s[:-1]
+            return s
     ''',
     "tests/test_calc.py": '''
         from calc import clamp, countdown
@@ -75,10 +81,19 @@ def test_full_workflow(make_project, capsys, monkeypatch):
     assert report.sources == ["calc.py"]  # auto-detected; tests/ excluded
     by_text = {(m.original, m.replacement): m for m in report.mutants}
 
-    # Module-level code is "covered" by every test; breaking the import kills them all.
-    assert len(by_text[('"fast"', "''")].killers) == 5
+    # Module-level code is "covered" by every test, but breaking the import credits none of them
+    # and is left out of the score.
+    broken = by_text[('"fast"', "''")]
+    assert broken.status == BREAKS_IMPORT and broken.import_time and broken.id == "calc.py#0"
+    assert broken.killers == [] and len(broken.crashed) == 5
     assert by_text[("not MODE", "MODE")].detail == "breaks import/collection"
+    assert report.summary.mutants_breaks_import >= 2
+    assert all(not set(m.killers) & set(m.crashed) for m in report.mutants)
     assert by_text[('"MODE must be set"', "''")].status == NO_COVERAGE
+    # A function no test calls is not covered, although its `def` line runs at import.
+    uncalled = [m for m in report.mutants if m.line >= 22]
+    assert uncalled and {m.status for m in uncalled} == {NO_COVERAGE}
+    assert not any(m.import_time for m in uncalled)
     # An infinite loop is blamed on the test that hung.
     hang = by_text[("n -= 1", "n += 1")]
     assert hang.status == TIMEOUT and hang.killers == ["tests/test_calc.py::test_countdown"]

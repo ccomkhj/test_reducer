@@ -195,8 +195,11 @@ class SourceModule:
                     if isinstance(node, (ast.If, ast.While, ast.IfExp)) and hasattr(new, "test"):
                         span_old, span_new = node.test, new.test
                     lines = set(range(span_old.lineno, (span_old.end_lineno or span_old.lineno) + 1))
-                    if stmt is not None and not isinstance(stmt, (ast.If, ast.While)):
-                        lines.add(stmt.lineno)
+                    # A mutated statement is its own statement: its parent's line (e.g. the
+                    # `def`, which runs at import) says nothing about whether it is reached.
+                    owner = node if isinstance(node, ast.stmt) else stmt
+                    if owner is not None and not isinstance(owner, (ast.If, ast.While)):
+                        lines.add(owner.lineno)
                     yield MutationPoint(
                         index=index,
                         operator=op.name,

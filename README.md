@@ -107,6 +107,7 @@ faster than a full analysis.
 | ✗ **subsumed by X** / **covered by X + Y** | Kept tests together catch everything this test catches. | Delete it, or merge it into a `parametrize`. |
 | ⚠ **flaky** / **failing** | Outcome changed between baseline runs, or failed without mutations. Never analysed, never removed. | Fix it first. |
 | 🧟 **surviving mutant** | A bug none of your tests catch. | Write *one* targeted test (`report -f agent` helps). |
+| 🧟 **import-time survivor** | A surviving mutant in module-level code (a constant, a lookup table). Every test "reaches" it just by importing, so it may simply be unused by anything tested. | Test the code that reads it, or mark the line `# pragma: no mutate`. |
 
 ## How it works
 
@@ -132,8 +133,9 @@ faster than a full analysis.
    warm pytest process collects your suite once and forks per mutant; the child swaps in the mutated
    function's code object, so there is no interpreter or pytest start-up per mutant. Mutants in
    module-level code fall back to a fresh subprocess (`--isolate` forces that everywhere). Files on
-   disk are never changed. Hanging tests are stopped by a timeout and count as kills; tests that fail
-   only because the mutated module no longer imports get no credit.
+   disk are never changed. Hanging tests are stopped by a timeout and count as kills. A mutant that
+   makes its module fail to import credits no test and is reported as *breaks import*, outside the
+   score.
 4. **Reduce.** Weighted set cover: pinned and essential tests first, then greedy, then a pass that
    drops any kept test the others already make redundant. The reduced suite **kills the same mutants
    and covers the same lines** as the full suite (`--no-keep-coverage` drops the coverage requirement).
@@ -284,6 +286,8 @@ So the tool is built to be conservative:
 - **Pin what mutants can't see.** A test can matter for reasons mutants don't model: performance, real
   integrations, regressions for a specific issue, documenting an API. Mark it `@pytest.mark.keep` or
   add a pattern to `keep = ["tests/contract/*"]`.
+- **Interrupted runs are labelled.** Ctrl-C or SIGTERM (e.g. a CI timeout) saves what was measured
+  as a *partial* report; `prune` refuses it and `pytest --reduced` runs the full suite.
 - **Sampling is labelled.** `--max-mutants` makes the run faster but makes more tests look redundant;
   the report says so.
 
@@ -292,8 +296,10 @@ Other things to know:
 - **Survivors are sometimes equivalent mutants**, changes that can't alter behaviour, such as
   `raise KeyError` → `pass` right before a `del` that raises `KeyError` anyway. Mark the line
   `# pragma: no mutate`.
-- **Speed.** The fork server makes each mutant cost roughly the tests that reach it. For a first look
-  at a big codebase use `--max-mutants 300`, or `--since main` on a PR.
+- **Speed.** The fork server makes each mutant cost roughly the tests that reach it; module-level
+  mutants need a fresh process and run every test. A lower-bound estimate is printed before the
+  mutant phase starts. For a first look at a big codebase use `--max-mutants 300`, or `--since main`
+  on a PR.
 - **Fork safety.** If your tests start threads or hold connections at collection time and results look
   wrong, run with `--isolate` (one fresh process per mutant, slower but fully isolated).
 - **Parametrized tests** are pruned only when every case is redundant. Otherwise the redundant cases are

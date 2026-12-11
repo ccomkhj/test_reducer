@@ -74,3 +74,10 @@ def test_equivalent_and_duplicate_mutants_are_filtered():
     constants = [p.redundancy for p in module.points if p.operator == "constant"]
     # Both `1 -> 2` mutants compile to the same bytecode (x + 3): only the first is run.
     assert constants == ["", "duplicate"]
+
+
+def test_reach_lines_never_include_the_enclosing_def():
+    # The `def` line runs at import; counting it would make the body look reached by every test.
+    source = "def f(s):\n    if s:\n        s = s[:-1]\n    return s\n"
+    module = SourceModule("m.py", source)
+    assert module.points and all(1 not in p.lines for p in module.points)

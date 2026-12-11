@@ -11,7 +11,9 @@ import json
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional
 
-SCHEMA_VERSION = 1
+#: 2: mutant ids are ``file#index``; import-breaking mutants get their own status;
+#:    killers and crashed are disjoint; ``partial`` and ``import_time`` added.
+SCHEMA_VERSION = 2
 
 # Mutant statuses
 KILLED = "killed"
@@ -19,6 +21,10 @@ SURVIVED = "survived"
 NO_COVERAGE = "no_coverage"
 TIMEOUT = "timeout"  # counted as killed (by the test that hung)
 ERROR = "error"  # infrastructure problem; excluded from the score
+#: the mutant makes the module fail to import: says nothing about any test; excluded from the score
+BREAKS_IMPORT = "breaks_import"
+#: the run was interrupted before this mutant ran; excluded from the score
+NOT_RUN = "not_run"
 
 # Test statuses after reduction
 KEPT = "kept"
@@ -73,12 +79,14 @@ class Mutant:
     replacement: str
     lines: List[int] = field(default_factory=list)
     status: str = ""
-    #: tests that fail (or hang) with this mutant
+    #: tests that fail (or hang) with this mutant; never contains a crashed test
     killers: List[str] = field(default_factory=list)
-    #: subset of killers that could not even import/collect: no credit to them
+    #: tests that could not even import/collect with this mutant: no credit to them
     crashed: List[str] = field(default_factory=list)
     covered_by: List[str] = field(default_factory=list)
     detail: str = ""
+    #: module-level code, reached by every test only because importing runs it
+    import_time: bool = False
 
     @property
     def detected(self) -> bool:
@@ -97,6 +105,8 @@ class Summary:
     mutants_no_coverage: int = 0
     mutants_timeout: int = 0
     mutants_error: int = 0
+    mutants_breaks_import: int = 0
+    mutants_not_run: int = 0
     #: equivalent/duplicate/invalid mutants skipped before running (bytecode-identical)
     mutants_filtered: int = 0
     #: mutants re-run against the reduced suite to confirm it still kills them
@@ -137,6 +147,8 @@ class Report:
     version: int = SCHEMA_VERSION
     tool_version: str = ""
     created: str = ""
+    #: the run was interrupted: verdicts rest on an incomplete matrix; prune and --reduced refuse it
+    partial: bool = False
 
     # -- convenience ---------------------------------------------------------
     @property
@@ -177,6 +189,7 @@ class Report:
             version=data.get("version", SCHEMA_VERSION),
             tool_version=data.get("tool_version", ""),
             created=data.get("created", ""),
+            partial=data.get("partial", False),
         )
 
     @classmethod

@@ -61,7 +61,13 @@ def render_agent(report: Report, limit: int = 30, **options) -> str:
         cache: Dict[str, List[str]] = {}
         for i, ((file, line), group) in enumerate(list(by_line.items())[: limit or None], start=1):
             reached = max(len(m.covered_by) for m in group)
-            add(f"### {i}. `{file}:{line}`" + (f" (executed by {reached} tests)" if reached else " (never executed by any test)"))
+            if any(m.import_time for m in group):
+                where = " (module-level: runs when the module is imported; check whether any code path reads it)"
+            elif reached:
+                where = f" (executed by {reached} tests)"
+            else:
+                where = " (never executed by any test)"
+            add(f"### {i}. `{file}:{line}`{where}")
             add("")
             ctx = _context(root, group[0], cache)
             if ctx:

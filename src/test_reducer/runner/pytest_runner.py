@@ -29,7 +29,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Set
 
 from .base import Runner, RunnerError
 
@@ -106,6 +106,7 @@ class PytestRunner(Runner):
         self._env = self._build_env()
         self._local = threading.local()
         self._servers: List["ForkServer"] = []
+        self._procs: Set[subprocess.Popen] = set()
         self._lock = threading.Lock()
 
     # -- setup ---------------------------------------------------------------
@@ -200,11 +201,16 @@ class PytestRunner(Runner):
                 stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 start_new_session=(os.name != "nt"),
             )
+            with self._lock:
+                self._procs.add(proc)
             try:
                 result.returncode = proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 result.timed_out = True
                 _kill(proc)
+            finally:
+                with self._lock:
+                    self._procs.discard(proc)
         result.wall = time.monotonic() - start
         result.output = Path(log_path).read_text(encoding="utf-8", errors="replace")[-6000:]
         result.invalid = result.returncode == EXIT_INVALID_MUTANT
@@ -247,9 +253,14 @@ class PytestRunner(Runner):
         out.mode = "isolated"
         return out
 
-    def cleanup(self) -> None:
+    def cleanup(self, force: bool = False) -> None:
+        """Stop every process; ``force`` kills busy fork servers instead of letting them finish."""
+        with self._lock:
+            procs = list(self._procs)
+        for proc in procs:  # still running only if the analysis was interrupted
+            _kill(proc)
         for server in self._servers:
-            server.close()
+            server.close(wait=0 if force else 5)
         shutil.rmtree(self.workdir, ignore_errors=True)
 
 
@@ -310,7 +321,7 @@ class ForkServer:
         _unlink(out_path)
         return result
 
-    def close(self) -> None:
+    def close(self, wait: float = 5) -> None:
         for fh in (getattr(self, "_commands", None), getattr(self, "_replies", None)):
             try:
                 if fh:
@@ -319,7 +330,7 @@ class ForkServer:
                 pass
         if self.proc.poll() is None:
             try:
-                self.proc.wait(timeout=5)
+                self.proc.wait(timeout=wait)
             except subprocess.TimeoutExpired:
                 _kill(self.proc)
         self._log.close()

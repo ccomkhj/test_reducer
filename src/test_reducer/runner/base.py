@@ -25,5 +25,5 @@ class Runner:
     def run_mutant(self, file, index, tests, test_paths, timeout):  # pragma: no cover
         raise NotImplementedError
 
-    def cleanup(self) -> None:  # pragma: no cover - interface
+    def cleanup(self, force: bool = False) -> None:  # pragma: no cover - interface
         pass

@@ -7,7 +7,7 @@ from typing import List
 from .._term import seconds
 from ..model import Report
 from . import register
-from .console import file_gaps, redundant_sorted, survived_sorted
+from .console import IMPORT_TIME_NOTE, file_gaps, mutant_counts, redundant_sorted, split_import_time, survived_sorted
 
 
 def _code(text: str) -> str:
@@ -24,7 +24,9 @@ def render_markdown(report: Report, limit: int = 50, **options) -> str:
     add = out.append
     add("## ✂️ test-reducer")
     add("")
-    if s.tests_redundant:
+    if report.partial:
+        add("> ⚠️ **Partial report**: the run was interrupted, so these verdicts are incomplete.")
+    elif s.tests_redundant:
         add(f"**{s.tests_passing} → {s.tests_kept} tests (−{s.reduction:.0f}%)** with the same "
             f"mutation score{' and line coverage' if report.settings.get('keep_coverage', True) else ''}.")
     else:
@@ -36,8 +38,7 @@ def render_markdown(report: Report, limit: int = 50, **options) -> str:
     add(f"| Test time | {seconds(s.duration_full)} | {seconds(s.duration_kept)} |")
     add(f"| Mutation score | {s.mutation_score:.1f}% | {s.mutation_score:.1f}% |")
     add("")
-    add(f"Mutants: {s.mutants_total} total, {s.mutants_killed + s.mutants_timeout} killed, "
-        f"{s.mutants_survived} survived, {s.mutants_no_coverage} not covered.")
+    add(f"Mutants: {s.mutants_total} total, " + ", ".join(f"{n} {label}" for label, n, _ in mutant_counts(s)) + ".")
     add("")
 
     redundant = redundant_sorted(report)
@@ -68,21 +69,27 @@ def render_markdown(report: Report, limit: int = 50, **options) -> str:
         add("</details>")
         add("")
 
-    survived = survived_sorted(report)
-    if survived:
-        add(f"<details><summary><b>Surviving mutants ({len(survived)})</b>: bugs no test catches, worst files first</summary>")
-        add("")
-        add("| Location | Original | Mutant |")
-        add("|---|---|---|")
-        for m in survived[: limit or None]:
-            add(f"| `{m.file}:{m.line}` | {_code(m.original)} | {_code(m.replacement)} |")
-        if limit and len(survived) > limit:
-            add(f"| … | {len(survived) - limit} more | |")
-        add("")
-        add("</details>")
-        add("")
+    survived, import_time = split_import_time(survived_sorted(report))
+    _mutant_table(out, survived, limit, "Surviving mutants", "bugs no test catches, worst files first")
+    _mutant_table(out, import_time, limit, "Import-time survivors", IMPORT_TIME_NOTE)
     for w in report.warnings:
         add(f"> ⚠️ {w}")
     if report.warnings:
         add("")
     return "\n".join(out)
+
+
+def _mutant_table(out: List[str], mutants, limit: int, title: str, note: str) -> None:
+    if not mutants:
+        return
+    out.append(f"<details><summary><b>{title} ({len(mutants)})</b>: {note}</summary>")
+    out.append("")
+    out.append("| Location | Original | Mutant |")
+    out.append("|---|---|---|")
+    for m in mutants[: limit or None]:
+        out.append(f"| `{m.file}:{m.line}` | {_code(m.original)} | {_code(m.replacement)} |")
+    if limit and len(mutants) > limit:
+        out.append(f"| … | {len(mutants) - limit} more | |")
+    out.append("")
+    out.append("</details>")
+    out.append("")

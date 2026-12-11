@@ -52,11 +52,16 @@ def pytest_collection_modifyitems(session, config, items):
     if not report.exists():
         raise pytest.UsageError(f"--reduced: {report} not found; run `test-reducer` first")
     data = json.loads(report.read_text(encoding="utf-8"))
+    reporter = config.pluginmanager.get_plugin("terminalreporter")
+    if data.get("partial"):
+        if reporter:
+            reporter.write_line("test-reducer: the last analysis was interrupted (partial report); running the "
+                                "FULL suite. Run `test-reducer` to completion to enable --reduced.", yellow=True)
+        return
     root = Path(data.get("root") or config.rootpath)
     test_files = {t["file"] for t in data["tests"].values()}
     changed = [rel for rel, digest in data.get("fingerprints", {}).items() if _sha(root / rel) != digest]
     stale_code = [rel for rel in changed if rel not in test_files or rel.endswith("conftest.py")]
-    reporter = config.pluginmanager.get_plugin("terminalreporter")
     if stale_code:
         if reporter:
             reporter.write_line(

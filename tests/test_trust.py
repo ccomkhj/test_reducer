@@ -157,3 +157,48 @@ def test_reduced_falls_back_to_full_suite_when_code_changed(make_project, config
     lib.write_text(lib.read_text().replace("x * 2", "x + x"))
     out = _pytest(root, "--reduced")
     assert "deselected" not in out and "FULL suite" in out
+
+
+def test_interrupted_run_saves_a_partial_report_that_is_never_acted_on(make_project, monkeypatch, tmp_path):
+    import test_reducer.core as core
+    from test_reducer.cli import EXIT_ERROR, EXIT_INTERRUPTED, main
+    from test_reducer.model import NOT_RUN, Report
+
+    root = make_project({"lib.py": LIB, "tests/test_lib.py": TESTS})
+    record, calls = core._record, []
+
+    def interrupt_on_third(m, out, order):
+        calls.append(m.id)
+        if len(calls) == 3:
+            raise KeyboardInterrupt
+        record(m, out, order)
+
+    monkeypatch.setattr(core, "_record", interrupt_on_third)
+    extra = tmp_path / "out.json"
+    code = main(["--root", str(root), "--python", sys.executable, "-q", "-j", "1", "--json", str(extra)])
+    assert code == EXIT_INTERRUPTED
+
+    report = Report.load(str(root / ".test-reducer" / "report.json"))
+    assert report.partial and Report.load(str(extra)).partial
+    statuses = [m.status for m in report.mutants]
+    assert statuses.count(NOT_RUN) == report.summary.mutants_not_run > 0
+    assert any("PARTIAL" in w for w in report.warnings)
+    assert main(["prune", "--root", str(root), "--write"]) == EXIT_ERROR
+    out = _pytest(root, "--reduced")
+    assert "deselected" not in out and "FULL suite" in out
+
+
+def test_estimate_charges_startup_per_mutant_and_every_covering_test():
+    from test_reducer.core import FORK_COST, estimate_seconds
+    from test_reducer.model import Mutant
+
+    def mutant(covered, import_time=False):
+        return Mutant(id="m", file="a.py", index=0, line=1, col=0, operator="op", description="",
+                      original="a", replacement="b", covered_by=covered, import_time=import_time)
+
+    durations = {"t1": 1.0, "t2": 3.0}
+    todo = [mutant(["t1", "t2"]), mutant(["t1"], import_time=True)]
+    # The import-time mutant needs a fresh interpreter (overhead 2s) even in fork mode.
+    assert estimate_seconds(todo, durations, overhead=2.0, jobs=2, fork=True) == pytest.approx(
+        (FORK_COST + 4.0 + 2.0 + 1.0) / 2)
+    assert estimate_seconds(todo, durations, overhead=2.0, jobs=1, fork=False) == pytest.approx(2.0 + 4.0 + 2.0 + 1.0)

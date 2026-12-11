@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict, List, Tuple
 
 from .._term import Style, plural, seconds, truncate, width
 from ..model import NO_COVERAGE, SURVIVED, Mutant, Report, TestResult, short_nodeid
@@ -65,6 +65,26 @@ def survived_sorted(report: Report) -> List[Mutant]:
     return sorted(report.survived, key=lambda m: (rank[m.file], m.line, m.col))
 
 
+def split_import_time(mutants: List[Mutant]) -> Tuple[List[Mutant], List[Mutant]]:
+    """(survivors in code tests call, survivors in module-level code every test merely imports)."""
+    return [m for m in mutants if not m.import_time], [m for m in mutants if m.import_time]
+
+
+#: Heading note for import-time survivors (shared by every renderer).
+IMPORT_TIME_NOTE = "module-level values no test checks (reached only because importing runs them)"
+
+
+def mutant_counts(s) -> List[Tuple[str, int, str]]:
+    """(label, count, color) for the summary line; zero counts other than killed are omitted."""
+    rows = [("killed", s.mutants_killed + s.mutants_timeout, "green"),
+            ("survived", s.mutants_survived, "red"),
+            ("not covered", s.mutants_no_coverage, "yellow"),
+            ("break import (not scored)", s.mutants_breaks_import, "gray"),
+            ("not run", s.mutants_not_run, "gray"),
+            ("errors", s.mutants_error, "gray")]
+    return [r for i, r in enumerate(rows) if i == 0 or r[1]]
+
+
 def mutant_label(m: Mutant, limit: int = 60) -> str:
     old = truncate(m.original, limit // 2)
     new = truncate(m.replacement, limit // 2)
@@ -82,18 +102,16 @@ def render_console(report: Report, color: bool = False, limit: int = 15, **optio
     add("")
     add(st(" test-reducer", "bold") + st(f" {report.tool_version}", "dim"))
     add("")
+    if report.partial:
+        add("  " + st("PARTIAL REPORT", "yellow", "bold")
+            + st("  the run was interrupted; verdicts below are incomplete", "yellow"))
+        add("")
     failing = s.tests_total - s.tests_passing
     suite = f"{plural(s.tests_total, 'test')}"
     if failing:
         suite += st(f" ({failing} failing/skipped, ignored)", "yellow")
     add(f"  {st('Suite', 'bold'):<20} {suite} · {seconds(s.duration_full)}")
-    parts = [f"{s.mutants_total} mutants", st(f"{s.mutants_killed + s.mutants_timeout} killed", "green")]
-    if s.mutants_survived:
-        parts.append(st(f"{s.mutants_survived} survived", "red"))
-    if s.mutants_no_coverage:
-        parts.append(st(f"{s.mutants_no_coverage} not covered", "yellow"))
-    if s.mutants_error:
-        parts.append(st(f"{s.mutants_error} errors", "gray"))
+    parts = [f"{s.mutants_total} mutants"] + [st(f"{n} {label}", c) for label, n, c in mutant_counts(s)]
     add(f"  {st('Mutants', 'bold'):<20} " + " · ".join(parts))
     score_color = "green" if s.mutation_score >= 80 else "yellow" if s.mutation_score >= 60 else "red"
     add(f"  {st('Score', 'bold'):<20} " + st(f"{s.mutation_score:.1f}%", score_color, "bold") + " mutation score")
@@ -102,7 +120,9 @@ def render_console(report: Report, color: bool = False, limit: int = 15, **optio
 
     since = report.settings.get("since")
     candidates = [t for t in report.tests.values() if t.candidate and t.passed]
-    if s.tests_redundant and since:
+    if report.partial:
+        add("  " + st("…  No verdict yet: the run stopped before every mutant ran.", "yellow", "bold"))
+    elif s.tests_redundant and since:
         add("  " + st("✂  ", "magenta")
             + st(f"{s.tests_redundant} of {plural(len(candidates), 'test')} changed since {since}", "bold")
             + st(" add nothing", "magenta", "bold")
@@ -148,17 +168,9 @@ def render_console(report: Report, color: bool = False, limit: int = 15, **optio
             add(st(f"    … {len(gaps) - limit} more", "dim"))
         add("")
 
-    survived = survived_sorted(report)
-    if survived:
-        add(st(f"  SURVIVING MUTANTS ({len(survived)})", "bold", "red") + st("  bugs no test catches", "dim"))
-        loc_w = min(40, max(len(f"{m.file}:{m.line}") for m in survived) + 2)
-        for m in survived[: limit if limit else None]:
-            loc = f"{m.file}:{m.line}"
-            pad = " " * max(1, loc_w - len(loc))
-            add(f"    {st(loc, 'cyan')}{pad}{mutant_label(m, max(30, w - loc_w - 8))}")
-        if limit and len(survived) > limit:
-            add(st(f"    … {len(survived) - limit} more", "dim"))
-        add("")
+    survived, import_time = split_import_time(survived_sorted(report))
+    _mutant_list(out, st, survived, limit, w, "SURVIVING MUTANTS", "bugs no test catches")
+    _mutant_list(out, st, import_time, limit, w, "IMPORT-TIME SURVIVORS", IMPORT_TIME_NOTE)
 
     for warning in report.warnings:
         add(st(f"  ! {warning}", "yellow"))
@@ -166,7 +178,9 @@ def render_console(report: Report, color: bool = False, limit: int = 15, **optio
         add("")
 
     steps = []
-    if s.tests_redundant:
+    if report.partial:
+        steps.append(("test-reducer", "run to completion (prune and pytest --reduced refuse a partial report)"))
+    elif s.tests_redundant:
         steps.append(("pytest --reduced", f"run only the {s.tests_kept} kept tests (full suite stays for nightly)"))
         steps.append(("test-reducer prune", f"preview a diff deleting {plural(s.tests_redundant, 'redundant test')}"))
     if s.mutants_survived:
@@ -177,6 +191,20 @@ def render_console(report: Report, color: bool = False, limit: int = 15, **optio
             add(f"    {st(cmd, 'cyan'):<{38 if not color else 47}} {st(what, 'dim')}")
         add("")
     return "\n".join(out)
+
+
+def _mutant_list(out, st, mutants, limit, w, title, note) -> None:
+    if not mutants:
+        return
+    out.append(st(f"  {title} ({len(mutants)})", "bold", "red") + st(f"  {note}", "dim"))
+    loc_w = min(40, max(len(f"{m.file}:{m.line}") for m in mutants) + 2)
+    for m in mutants[: limit if limit else None]:
+        loc = f"{m.file}:{m.line}"
+        pad = " " * max(1, loc_w - len(loc))
+        out.append(f"    {st(loc, 'cyan')}{pad}{mutant_label(m, max(30, w - loc_w - 8))}")
+    if limit and len(mutants) > limit:
+        out.append(st(f"    … {len(mutants) - limit} more", "dim"))
+    out.append("")
 
 
 def _scope(report: Report) -> str:
@@ -198,9 +226,14 @@ def _scope(report: Report) -> str:
 
 
 def _test_list(out, st, tests, limit, mark, color, w, describe) -> None:
-    """Tests grouped under their file, names without the file prefix."""
+    """Tests grouped under their file, names without the file prefix.
+
+    Names and reasons both identify and explain a verdict, so neither is cut to fit the other:
+    a reason that does not fit beside the name goes on its own line below it.
+    """
     shown = tests[: limit or None]
     names = {t.nodeid: short_nodeid(t.nodeid, t.nodeid) for t in shown}
+    indent = 8  # "      ✗ "
     name_w = min(56, max(len(n) for n in names.values()) + 2)
     by_file = {}
     for t in shown:
@@ -208,5 +241,9 @@ def _test_list(out, st, tests, limit, mark, color, w, describe) -> None:
     for file, group in by_file.items():
         out.append(st(f"    {file}", "dim"))
         for t in group:
-            name = truncate(names[t.nodeid], name_w - 2)
-            out.append(f"      {st(mark, color)} {name:<{name_w}}" + st(truncate(describe(t), max(20, w - name_w - 10)), "dim"))
+            reason = " ".join(describe(t).split())
+            if len(reason) <= w - indent - name_w:
+                out.append(f"      {st(mark, color)} {truncate(names[t.nodeid], name_w - 2):<{name_w}}" + st(reason, "dim"))
+            else:
+                out.append(f"      {st(mark, color)} {truncate(names[t.nodeid], w - indent)}")
+                out.append(" " * (indent + 2) + st(truncate(reason, w - indent - 2), "dim"))
