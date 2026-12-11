@@ -35,8 +35,7 @@ def _parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--root", default=".", help="project directory (default: current directory)")
 
-    run = sub.add_parser("run", parents=[common], help="analyse the test suite (default)",
-                         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    run = sub.add_parser("run", parents=[common], help="analyse the test suite (default)")
     run.add_argument("tests", nargs="*", help="test files/directories (default: pytest's discovery)")
     run.add_argument("-s", "--source", action="append", metavar="PATH",
                      help="source package/module to mutate (repeatable; default: auto-detect)")
