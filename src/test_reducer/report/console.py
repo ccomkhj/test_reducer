@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from textwrap import wrap
 from typing import Dict, List
 
 from .._term import Style, plural, seconds, truncate, width
@@ -208,5 +209,15 @@ def _test_list(out, st, tests, limit, mark, color, w, describe) -> None:
     for file, group in by_file.items():
         out.append(st(f"    {file}", "dim"))
         for t in group:
-            name = truncate(names[t.nodeid], name_w - 2)
-            out.append(f"      {st(mark, color)} {name:<{name_w}}" + st(truncate(describe(t), max(20, w - name_w - 10)), "dim"))
+            reason = " ".join(describe(t).split())
+            row = f"      {st(mark, color)} "
+            available = w - 8 - len(reason)
+            if available >= min(18, name_w):
+                column = min(name_w, available)
+                name = truncate(names[t.nodeid], column - 2)
+                out.append(f"{row}{name:<{column}}" + st(reason, "dim"))
+            else:
+                name = truncate(names[t.nodeid], min(name_w - 2, w - 8))
+                out.append(row + name)
+                for line in wrap(reason, w - 8, break_on_hyphens=False, break_long_words=False):
+                    out.append("        " + st(line, "dim"))
